@@ -1,0 +1,349 @@
+desc: ReversoVerb - Reverse Echo Reverb (guitar)
+//tags: reverb reverse delay guitar ambient
+//author: ReversoVerb
+//
+// Signal flow (wet path):
+//   in -> pre-delay -> [Reverse engine*] -> diffusers -> Hall (8-line FDN) / Swell (reverse-envelope taps)
+//      -> [Reverse engine*] -> tone (low/high cut) -> width -> ducking -> mix
+//   * position of the reverse engine is chosen with "Reverse: Routing".
+//
+// All processing in 64-bit float. Delay reads in the modulated FDN use 4-point Hermite
+// interpolation; every other delay read is integer (no interpolation loss).
+// No @gfx section: REAPER draws the sliders, costs zero UI CPU.
+
+in_pin:Left
+in_pin:Right
+out_pin:Left
+out_pin:Right
+
+options:maxmem=16777216
+
+slider1:mix=35<0,100,0.1>Mix (%)
+slider2:outdb=0<-24,12,0.1>Output (dB)
+slider3:predelay=20<0,500,1>Reverb: Pre-delay (ms)
+slider4:size=55<0,100,0.1>Reverb: Size
+slider5:decay=3.5<0.2,30,0.01:log=3>Reverb: Decay (s)
+slider6:damp=6000<500,20000,1:log=4000>Reverb: HF Damping (Hz)
+slider7:diffusion=75<0,100,0.1>Reverb: Diffusion (%)
+slider8:moddepth=30<0,100,0.1>Reverb: Mod Depth (%)
+slider9:modrate=0.6<0.05,5,0.01:log=0.5>Reverb: Mod Rate (Hz)
+slider10:freeze=0<0,1,1{Off,On}>Reverb: Freeze
+slider11:swblend=0<0,100,0.1>Swell Verb: Blend (0=Hall 100=Swell)
+slider12:swlen=450<50,1500,1>Swell Verb: Length (ms)
+slider13:swcurve=2<0.3,6,0.01>Swell Verb: Rise Curve
+slider14:route=1<0,2,1{Parallel (reverb + reverse echo),Reverse > Reverb,Reverb > Reverse}>Reverse: Routing
+slider15:revmix=50<0,100,0.1>Reverse: Mix (0=forward 100=only reversed)
+slider16:revlen=400<20,2000,1:log=400>Reverse: Length (ms)
+slider17:revsync=0<0,10,1{Off,1/16,1/8T,1/8,1/8D,1/4T,1/4,1/4D,1/2,1/2D,1/1}>Reverse: Tempo Sync
+slider18:revfb=30<0,95,0.1>Reverse: Feedback (%)
+slider19:revxf=15<1,50,0.1>Reverse: Crossfade (%)
+slider20:revswell=50<0,100,0.1>Reverse: Swell Shape (%)
+slider21:revoff=0<0,90,0.1>Reverse: Stereo Offset (%)
+slider22:lowcut=150<20,1000,1:log=150>Wet: Low Cut (Hz)
+slider23:highcut=9000<1000,20000,1:log=6000>Wet: High Cut (Hz)
+slider24:width=100<0,200,0.1>Wet: Width (%)
+slider25:duck=0<0,100,0.1>Wet: Ducking (%)
+slider26:duckrel=250<20,2000,1:log=300>Wet: Duck Release (ms)
+
+@init
+ext_noinit = 1;   // keep tails alive across transport start/stop; @init only on load / srate change
+hpi = $pi * 0.5;
+
+// ---------- memory allocator ----------
+mp = 0;
+function pow2ge(n) local(p) ( p = 1; while (p < n) ( p *= 2; ); p; );
+function alloc(n) local(p) ( p = mp; mp += n; memset(p, 0, n); p; );
+
+// ---------- Schroeder allpass (integer delay) ----------
+function ap_setup(n) instance(buf len pos) ( len = max(1, floor(n)); buf = alloc(len); pos = 0; );
+function ap(x, k) instance(buf len pos) local(z, v)
+(
+  z = buf[pos]; v = x - k*z; buf[pos] = v;
+  (pos += 1) >= len ? pos = 0;
+  z + k*v;
+);
+
+// ---------- biquad (TDF-II) ----------
+function bq(x) instance(b0 b1 b2 a1 a2 z1 z2) local(y)
+( y = b0*x + z1; z1 = b1*x - a1*y + z2; z2 = b2*x - a2*y; y; );
+function bq_lp(f, q) instance(b0 b1 b2 a1 a2) local(w, cw, al, a0)
+( w = 2*$pi*f/srate; cw = cos(w); al = sin(w)/(2*q); a0 = 1/(1+al);
+  b0 = (1-cw)*0.5*a0; b1 = (1-cw)*a0; b2 = b0; a1 = -2*cw*a0; a2 = (1-al)*a0; );
+function bq_hp(f, q) instance(b0 b1 b2 a1 a2) local(w, cw, al, a0)
+( w = 2*$pi*f/srate; cw = cos(w); al = sin(w)/(2*q); a0 = 1/(1+al);
+  b0 = (1+cw)*0.5*a0; b1 = -(1+cw)*a0; b2 = b0; a1 = -2*cw*a0; a2 = (1-al)*a0; );
+
+// ---------- reverse engine (one instance per channel) ----------
+// Two read heads. A head started at time t0 plays the buffer backwards: at age k it reads
+// x(t0-1-k) (read delay 2k+1, always integer => bit-exact samples, no interpolation).
+// A new head starts every L samples; the old one fades out over X samples (equal-power).
+function rv_setup(n) instance(buf mask w kmax main ona onb pend)
+( n = pow2ge(n); buf = alloc(n); mask = n-1; w = 0; kmax = n/2 - 4;
+  ona = onb = 0; main = 0; pend = -1; );
+
+function rv_due() instance(main ka La ona kb Lb onb)
+( main == 0 ? ((!ona || ka >= La) && !onb) : ((!onb || kb >= Lb) && !ona); );
+function rv_free() instance(main ona onb) ( main == 0 ? !onb : !ona; );
+
+function rv_trig(Ln, Xn) instance(main ka kfa La Xa ona kb kfb Lb Xb onb)
+(
+  main == 0 ? (
+    ona ? kfa = min(kfa, ka);              // A becomes the fading tail
+    kb = 0; kfb = 1e12; Lb = Ln; Xb = Xn; onb = 1; main = 1;
+  ) : (
+    onb ? kfb = min(kfb, kb);
+    ka = 0; kfa = 1e12; La = Ln; Xa = Xn; ona = 1; main = 0;
+  );
+);
+
+function rv_proc(x, fb, sw) instance(buf mask w kmax ka kfa La Xa ona kb kfb Lb Xb onb) local(o, of, g, s, t)
+(
+  // o  = what you hear  (equal-power crossfade: no level dip between grains)
+  // of = what is fed back (constant-amplitude sin^2 crossfade: loop gain <= feedback < 1, always stable)
+  o = of = 0;
+  ona ? (
+    g = (ka < Xa ? sin(hpi*ka/Xa) : 1);
+    ka >= kfa ? ( t = (ka-kfa)/Xa; t >= 1 ? (ona = 0; g = 0;) : g *= cos(hpi*t); );
+    t = min(ka/La, 1); s = (1 - sw + sw*t*t) * buf[(w - 1 - 2*ka) & mask];  // swell: quiet start -> full into the "suck"
+    o += g*s; of += g*g*s;
+    (ka += 1) > kmax ? ona = 0;
+  );
+  onb ? (
+    g = (kb < Xb ? sin(hpi*kb/Xb) : 1);
+    kb >= kfb ? ( t = (kb-kfb)/Xb; t >= 1 ? (onb = 0; g = 0;) : g *= cos(hpi*t); );
+    t = min(kb/Lb, 1); s = (1 - sw + sw*t*t) * buf[(w - 1 - 2*kb) & mask];
+    o += g*s; of += g*g*s;
+    (kb += 1) > kmax ? onb = 0;
+  );
+  t = fb*of;                                 // soft bound above 0.8 (only hit with very hot input)
+  abs(t) > 0.8 ? ( g = (abs(t) - 0.8)*5; t = sign(t)*(0.8 + 0.2*g/(1 + g)); );
+  buf[w] = x + t;
+  w = (w + 1) & mask;
+  o;
+);
+
+// ---------- allocations (depend on srate) ----------
+// pre-delay
+pd_n = pow2ge(0.5*srate + 2); pd_mask = pd_n - 1; pdL = alloc(pd_n); pdR = alloc(pd_n); pd_w = 0;
+
+// reverse: max L = 2 s, X <= L/2, read delay <= 2(L+X)+1 = 6 s worst case -> buffer >= 6.2 s
+revL.rv_setup(6.2*srate); revR.rv_setup(6.2*srate);
+
+// input diffusers (Dattorro-style lengths, slightly different per side)
+apL1.ap_setup(0.004771*srate); apL2.ap_setup(0.003595*srate); apL3.ap_setup(0.012730*srate); apL4.ap_setup(0.009307*srate);
+apR1.ap_setup(0.004513*srate); apR2.ap_setup(0.003867*srate); apR3.ap_setup(0.011970*srate); apR4.ap_setup(0.009833*srate);
+
+// FDN: 8 lines, base lengths in samples at size factor 1
+fdn_n = pow2ge(0.25*srate); fdn_mask = fdn_n - 1; fdn_w = 0;
+fb0 = alloc(fdn_n); fb1 = alloc(fdn_n); fb2 = alloc(fdn_n); fb3 = alloc(fdn_n);
+fb4 = alloc(fdn_n); fb5 = alloc(fdn_n); fb6 = alloc(fdn_n); fb7 = alloc(fdn_n);
+bd0 = 0.0313*srate; bd1 = 0.0379*srate; bd2 = 0.0431*srate; bd3 = 0.0477*srate;
+bd4 = 0.0539*srate; bd5 = 0.0613*srate; bd6 = 0.0677*srate; bd7 = 0.0731*srate;
+lp0 = lp1 = lp2 = lp3 = lp4 = lp5 = lp6 = lp7 = 0;
+o1s = 0; o1c = 1; o2s = 0; o2c = 1;
+
+// Swell verb (reverse-envelope / "non-linear reverse" style): rising multitap + smear allpasses
+NT = 24;
+sw_n = pow2ge(1.6*srate); sw_mask = sw_n - 1; swL = alloc(sw_n); swR = alloc(sw_n); sw_w = 0;
+tapL = alloc(NT); tapR = alloc(NT); tapG = alloc(NT); jitL = alloc(NT); jitR = alloc(NT);
+i = 0; loop(NT,
+  jitL[i] = (abs(sin((i+1)*12.9898)*43758.5453) % 1000) / 1000 - 0.5;  // deterministic pseudo-random
+  jitR[i] = (abs(sin((i+1)*78.2330)*12543.1234) % 1000) / 1000 - 0.5;
+  i += 1;
+);
+sapL1.ap_setup(0.0211*srate); sapL2.ap_setup(0.0277*srate);
+sapR1.ap_setup(0.0229*srate); sapR2.ap_setup(0.0263*srate);
+
+function hrd(b, d) local(rp, i, f, xm1, x0, x1, x2, c1, c2, c3)
+(
+  rp = fdn_w - d; i = floor(rp); f = rp - i;
+  xm1 = b[(i-1) & fdn_mask]; x0 = b[i & fdn_mask]; x1 = b[(i+1) & fdn_mask]; x2 = b[(i+2) & fdn_mask];
+  c1 = 0.5*(x1 - xm1);
+  c2 = xm1 - 2.5*x0 + 2*x1 - 0.5*x2;
+  c3 = 0.5*(x2 - xm1) + 1.5*(x0 - x1);
+  ((c3*f + c2)*f + c1)*f + x0;
+);
+
+env = 0;
+sm_c  = 1 - exp(-1/(0.02*srate));   // 20 ms parameter smoothing
+szs_c = 1 - exp(-1/(0.15*srate));   // 150 ms size glide (tape-like pitch glide, no clicks)
+first = 1;
+pendR = -1;
+
+@slider
+mix_t = mix/100;
+gdry_t = min(1, 2*(1 - mix_t)) * 10^(outdb/20);
+gwet_t = min(1, 2*mix_t) * 10^(outdb/20);
+
+pd_d = floor(predelay*0.001*srate);
+sz_t = 0.25 * 10^(size/100);        // 0.25 .. 2.5
+first ? sz_s = sz_t;
+dampa = (damp >= 19990 ? 0 : exp(-2*$pi*min(damp, 0.45*srate)/srate));   // max = damping off
+dk1 = diffusion*0.0075; dk2 = diffusion*0.00625;
+md_t = moddepth*0.01 * 0.0006*srate;   // up to 0.6 ms
+mw1 = 2*$pi*modrate/srate; mw2 = mw1*0.731;
+m1c = cos(mw1); m1s = sin(mw1); m2c = cos(mw2); m2s = sin(mw2);
+
+// swell verb taps
+bS_t = sin(hpi*swblend/100); bF_t = cos(hpi*swblend/100);
+(bF_t > 0.0001 && fdn_was_off) ? ( memset(fb0, 0, 8*fdn_n); lp0=lp1=lp2=lp3=lp4=lp5=lp6=lp7=0; );
+fdn_was_off = bF_t <= 0.0001;
+(bS_t > 0.0001 && sw_was_off) ? ( memset(swL, 0, sw_n); memset(swR, 0, sw_n); );
+sw_was_off = bS_t <= 0.0001;
+gsum = 0; i = 0;
+loop(NT,
+  t = (i+1)/NT;
+  tapG[i] = t^swcurve; gsum += tapG[i]*tapG[i];
+  tapL[i] = max(1, floor(swlen*0.001*srate*min(1, (i+1+0.8*jitL[i])/NT)));
+  tapR[i] = max(1, floor(swlen*0.001*srate*min(1, (i+1+0.8*jitR[i])/NT)));
+  i += 1;
+);
+gsum = 1.4/sqrt(gsum); i = 0; loop(NT, tapG[i] *= gsum; i += 1; );
+
+// reverse
+rv_mixF_t = cos(hpi*revmix/100); rv_mixR_t = sin(hpi*revmix/100);
+rv_fb = revfb/100;
+rv_sw = revswell/100;
+
+// tone
+hpL.bq_hp(lowcut, 0.7071); hpR.bq_hp(lowcut, 0.7071);
+hc = min(highcut, 0.45*srate); lpL.bq_lp(hc, 0.7071); lpR.bq_lp(hc, 0.7071);
+wid = width/100;
+duck_k = duck/100 * 20;
+datt = exp(-1/(0.005*srate)); drel = exp(-1/(duckrel*0.001*srate));
+
+ext_tail_size = (freeze ? -1 : floor((predelay*0.001 + decay*1.5 + 6*revlen*0.001/(1.0001-rv_fb) + swlen*0.001)*srate));
+
+first ? (
+  gdry = gdry_t; gwet = gwet_t; rmF = rv_mixF_t; rmR = rv_mixR_t; bF = bF_t; bS = bS_t; md = md_t;
+  first = 0;
+);
+
+@block
+// reverse length (tempo sync aware)
+revsync > 0 ? (
+  beats = (revsync == 1 ? 0.25 : revsync == 2 ? 1/3 : revsync == 3 ? 0.5 : revsync == 4 ? 0.75 :
+           revsync == 5 ? 2/3 : revsync == 6 ? 1 : revsync == 7 ? 1.5 : revsync == 8 ? 2 : revsync == 9 ? 3 : 4);
+  rl_ms = 60000/max(tempo, 20)*beats;
+) : rl_ms = revlen;
+rl_ms = min(max(rl_ms, 20), 2000);
+Ls = floor(rl_ms*0.001*srate);
+Xs = max(16, floor(Ls*revxf*0.01));
+offs = floor(Ls*revoff*0.01);
+
+// FDN decay gains from the (smoothed) size: g = 10^(-3 * len / (rt60*fs))
+freeze ? (
+  g0=g1=g2=g3=g4=g5=g6=g7=1; da = 0; inj = 0;
+) : (
+  k = -6.907755/(decay*srate) * sz_s;
+  g0 = exp(k*bd0); g1 = exp(k*bd1); g2 = exp(k*bd2); g3 = exp(k*bd3);
+  g4 = exp(k*bd4); g5 = exp(k*bd5); g6 = exp(k*bd6); g7 = exp(k*bd7);
+  da = dampa; inj = 0.35;
+);
+// LFO renormalisation + denormal guard (block rate, practically free)
+r = 1/sqrt(o1s*o1s + o1c*o1c); o1s *= r; o1c *= r;
+r = 1/sqrt(o2s*o2s + o2c*o2c); o2s *= r; o2c *= r;
+abs(lp0)<1e-25 ? lp0=0; abs(lp1)<1e-25 ? lp1=0; abs(lp2)<1e-25 ? lp2=0; abs(lp3)<1e-25 ? lp3=0;
+abs(lp4)<1e-25 ? lp4=0; abs(lp5)<1e-25 ? lp5=0; abs(lp6)<1e-25 ? lp6=0; abs(lp7)<1e-25 ? lp7=0;
+
+@sample
+inL = spl0; inR = spl1;
+
+// ---- parameter smoothing ----
+gdry += (gdry_t - gdry)*sm_c;  gwet += (gwet_t - gwet)*sm_c;
+rmF  += (rv_mixF_t - rmF)*sm_c; rmR += (rv_mixR_t - rmR)*sm_c;
+bF   += (bF_t - bF)*sm_c;       bS  += (bS_t - bS)*sm_c;
+md   += (md_t - md)*sm_c;
+sz_s += (sz_t - sz_s)*szs_c;
+
+// ---- pre-delay ----
+pdL[pd_w] = inL; pdR[pd_w] = inR;
+xL = pdL[(pd_w - pd_d) & pd_mask]; xR = pdR[(pd_w - pd_d) & pd_mask];
+pd_w = (pd_w + 1) & pd_mask;
+
+// ---- reverse grain scheduling (L self-clocks, R follows with optional offset) ----
+revL.rv_due() ? (
+  revL.rv_trig(Ls, Xs);
+  pendR = offs;
+);
+pendR == 0 ? ( revR.rv_free() ? ( revR.rv_trig(Ls, Xs); pendR = -1; ); ) : pendR > 0 ? pendR -= 1;
+
+// ---- reverse before the reverb ----
+route < 2 ? (
+  rL = revL.rv_proc(xL, rv_fb, rv_sw); rR = revR.rv_proc(xR, rv_fb, rv_sw);
+  route == 1 ? ( xL = rmF*xL + rmR*rL; xR = rmF*xR + rmR*rR; );
+);
+
+wL = wR = 0;
+
+// ---- input diffusion ----
+(bF > 0.0001 || bS > 0.0001) ? (
+  dL = apL4.ap(apL3.ap(apL2.ap(apL1.ap(xL, dk1), dk1), dk2), dk2);
+  dR = apR4.ap(apR3.ap(apR2.ap(apR1.ap(xR, dk1), dk1), dk2), dk2);
+);
+
+// ---- Hall: 8-line feedback delay network, Hadamard mixing, modulated, damped ----
+bF > 0.0001 ? (
+  t = o1s*m1c + o1c*m1s; o1c = o1c*m1c - o1s*m1s; o1s = t;
+  t = o2s*m2c + o2c*m2s; o2c = o2c*m2c - o2s*m2s; o2s = t;
+  y0 = hrd(fb0, bd0*sz_s + md*(1+o1s));
+  y1 = hrd(fb1, bd1*sz_s + md*(1+o1c));
+  y2 = hrd(fb2, bd2*sz_s + md*(1-o1s));
+  y3 = hrd(fb3, bd3*sz_s + md*(1-o1c));
+  y4 = hrd(fb4, bd4*sz_s + md*(1+o2s));
+  y5 = hrd(fb5, bd5*sz_s + md*(1+o2c));
+  y6 = hrd(fb6, bd6*sz_s + md*(1-o2s));
+  y7 = hrd(fb7, bd7*sz_s + md*(1-o2c));
+  lp0 = y0 + da*(lp0 - y0); lp1 = y1 + da*(lp1 - y1); lp2 = y2 + da*(lp2 - y2); lp3 = y3 + da*(lp3 - y3);
+  lp4 = y4 + da*(lp4 - y4); lp5 = y5 + da*(lp5 - y5); lp6 = y6 + da*(lp6 - y6); lp7 = y7 + da*(lp7 - y7);
+  // fast Walsh-Hadamard (24 add/sub), scaled by 1/sqrt(8) -> lossless
+  a0 = g0*lp0 + g1*lp1; a1 = g0*lp0 - g1*lp1; a2 = g2*lp2 + g3*lp3; a3 = g2*lp2 - g3*lp3;
+  a4 = g4*lp4 + g5*lp5; a5 = g4*lp4 - g5*lp5; a6 = g6*lp6 + g7*lp7; a7 = g6*lp6 - g7*lp7;
+  c0 = a0 + a2; c1 = a1 + a3; c2 = a0 - a2; c3 = a1 - a3;
+  c4 = a4 + a6; c5 = a5 + a7; c6 = a4 - a6; c7 = a5 - a7;
+  iL = inj*dL; iR = inj*dR;
+  fb0[fdn_w] = (c0 + c4)*0.35355339 + iL;
+  fb1[fdn_w] = (c1 + c5)*0.35355339 + iR;
+  fb2[fdn_w] = (c2 + c6)*0.35355339 - iL;
+  fb3[fdn_w] = (c3 + c7)*0.35355339 - iR;
+  fb4[fdn_w] = (c0 - c4)*0.35355339 + iL;
+  fb5[fdn_w] = (c1 - c5)*0.35355339 + iR;
+  fb6[fdn_w] = (c2 - c6)*0.35355339 - iL;
+  fb7[fdn_w] = (c3 - c7)*0.35355339 - iR;
+  fdn_w = (fdn_w + 1) & fdn_mask;
+  wL = bF*(y0 - y2 + y4 - y6)*0.5;
+  wR = bF*(y1 - y3 + y5 - y7)*0.5;
+);
+
+// ---- Swell verb: rising-envelope multitap that cuts off abruptly ----
+bS > 0.0001 ? (
+  swL[sw_w] = dL; swR[sw_w] = dR;
+  sL = sR = 0; i = 0;
+  loop(NT,
+    sL += tapG[i]*swL[(sw_w - tapL[i]) & sw_mask];
+    sR += tapG[i]*swR[(sw_w - tapR[i]) & sw_mask];
+    i += 1;
+  );
+  sw_w = (sw_w + 1) & sw_mask;
+  wL += bS*sapL2.ap(sapL1.ap(sL, 0.5), 0.5);
+  wR += bS*sapR2.ap(sapR1.ap(sR, 0.5), 0.5);
+);
+
+// ---- reverse after / beside the reverb ----
+route == 0 ? ( wL = rmF*wL + rmR*rL; wR = rmF*wR + rmR*rR; );
+route == 2 ? (
+  rL = revL.rv_proc(wL, rv_fb, rv_sw); rR = revR.rv_proc(wR, rv_fb, rv_sw);
+  wL = rmF*wL + rmR*rL; wR = rmF*wR + rmR*rR;
+);
+
+// ---- tone, width, ducking ----
+wL = lpL.bq(hpL.bq(wL)); wR = lpR.bq(hpR.bq(wR));
+m = (wL + wR)*0.5; s = (wL - wR)*0.5*wid; wL = m + s; wR = m - s;
+duck_k > 0 ? (
+  a = max(abs(inL), abs(inR));
+  env = (a > env ? a + datt*(env - a) : a + drel*(env - a));
+  dg = 1/(1 + duck_k*env); wL *= dg; wR *= dg;
+);
+
+spl0 = gdry*inL + gwet*wL;
+spl1 = gdry*inR + gwet*wR;

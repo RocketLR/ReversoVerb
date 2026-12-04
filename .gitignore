@@ -1,0 +1,4 @@
+vst3/build/
+*.user
+.DS_Store
+dist/
